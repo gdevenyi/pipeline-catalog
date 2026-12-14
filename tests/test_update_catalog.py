@@ -25,85 +25,90 @@ class TestVersionSortKey(unittest.TestCase):
 
     def test_mixed_suffix_versions(self) -> None:
         versions = ["1.0.0rc2", "1.0.0rc10", "1.0.0", "v0.11.3"]
-        # Must sort deterministically without TypeError
         result = sorted(versions, key=update_catalog.version_sort_key)
         self.assertEqual(len(result), 4)
         self.assertLess(result.index("1.0.0rc2"), result.index("1.0.0rc10"))
 
 
-class TestParsePipelineRecord(unittest.TestCase):
-    def test_parses_standard_keywords(self) -> None:
-        record = {
-            "id": 25167453,
-            "links": {"self_html": "https://zenodo.org/records/25167453"},
-            "metadata": {
-                "title": "fmriprep-25.2.8",
-                "keywords": [
-                    "Nipoppy",
-                    "pipeline_type:processing",
-                    "pipeline_name:fmriprep",
-                    "pipeline_version:25.2.8",
-                    "schema_version:1.0",
-                ],
-            },
+class TestParseIndexEntry(unittest.TestCase):
+    def test_parses_community_entry(self) -> None:
+        entry = {
+            "concept_id": "25167452",
+            "latest_record_id": "25167453",
+            "pipeline_type": "processing",
+            "pipeline_name": "fmriprep",
+            "pipeline_version": "25.2.8",
+            "config_schema_version": "1.0",
+            "in_nipoppy_community": True,
+            "path": "records/25167452/25167453/files",
+            "record_ids": ["25167453"],
+            "removed_record_ids": [],
         }
-        parsed = update_catalog.parse_pipeline_record(record)
+        parsed = update_catalog.parse_index_entry(entry)
         self.assertEqual(
             parsed,
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="fmriprep",
                 version="25.2.8",
+                concept_id="25167452",
                 record_id="25167453",
                 record_url="https://zenodo.org/records/25167453",
+                mirror_url=(
+                    "https://github.com/nipoppy/pipeline-store-mirror/tree/main/"
+                    "records/25167452/25167453/files"
+                ),
             ),
         )
 
-    def test_falls_back_to_subjects(self) -> None:
-        record = {
-            "id": 12345,
-            "metadata": {
-                "title": "dcm2bids-3.2.0",
-                "subjects": [
-                    {"subject": "Nipoppy"},
-                    {"subject": "pipeline_type:bidsification"},
-                    {"subject": "pipeline_name:dcm2bids"},
-                    {"subject": "pipeline_version:3.2.0"},
-                ],
-            },
+    def test_skips_non_community_entry(self) -> None:
+        entry = {
+            "concept_id": "15271391",
+            "latest_record_id": "15271392",
+            "pipeline_type": "processing",
+            "pipeline_name": "fmriprep_ciftify",
+            "pipeline_version": "2.3.3",
+            "in_nipoppy_community": False,
+            "record_ids": ["15271392"],
         }
-        parsed = update_catalog.parse_pipeline_record(record)
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
-        self.assertEqual(parsed.pipeline_type, "bidsification")
-        self.assertEqual(parsed.name, "dcm2bids")
-        self.assertEqual(parsed.version, "3.2.0")
-        self.assertEqual(parsed.record_url, "https://zenodo.org/records/12345")
+        self.assertIsNone(update_catalog.parse_index_entry(entry))
+
+    def test_skips_removed_concept_with_no_live_records(self) -> None:
+        entry = {
+            "concept_id": "12345678",
+            "latest_record_id": "12345679",
+            "pipeline_type": "processing",
+            "pipeline_name": "oldpipe",
+            "pipeline_version": "1.0.0",
+            "in_nipoppy_community": True,
+            "record_ids": [],
+            "removed_record_ids": ["12345679"],
+        }
+        self.assertIsNone(update_catalog.parse_index_entry(entry))
 
     def test_skips_untracked_pipeline_type(self) -> None:
-        record = {
-            "id": 24184533,
-            "metadata": {
-                "title": "giga_connectome-0.6.0",
-                "keywords": [
-                    "Nipoppy",
-                    "pipeline_type:extraction",
-                    "pipeline_name:giga_connectome",
-                    "pipeline_version:0.6.0",
-                ],
-            },
+        entry = {
+            "concept_id": "24184532",
+            "latest_record_id": "24184533",
+            "pipeline_type": "extraction",
+            "pipeline_name": "giga_connectome",
+            "pipeline_version": "0.6.0",
+            "in_nipoppy_community": True,
+            "record_ids": ["24184533"],
         }
-        self.assertIsNone(update_catalog.parse_pipeline_record(record))
+        self.assertIsNone(update_catalog.parse_index_entry(entry))
 
-    def test_skips_record_missing_keywords(self) -> None:
-        record = {
-            "id": 99999,
-            "metadata": {
-                "title": "Nipoppy poster",
-                "keywords": ["Nipoppy", "neuroimaging"],
-            },
+    def test_skips_entry_missing_metadata(self) -> None:
+        entry = {
+            "concept_id": "99999",
+            "latest_record_id": "100000",
+            "pipeline_type": "processing",
+            "pipeline_name": None,
+            "pipeline_version": "1.0.0",
+            "in_nipoppy_community": True,
+            "record_ids": ["100000"],
         }
-        self.assertIsNone(update_catalog.parse_pipeline_record(record))
+        self.assertIsNone(update_catalog.parse_index_entry(entry))
 
 
 class TestMergeCatalog(unittest.TestCase):
@@ -113,33 +118,41 @@ class TestMergeCatalog(unittest.TestCase):
             {"name": "tractoflow", "versions": ["2.4.2"]},
         ]
         incoming = [
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="fmriprep",
                 version="25.2.3",
+                concept_id="1",
                 record_id="1",
                 record_url="https://zenodo.org/records/1",
+                mirror_url="",
             ),
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="FMRIPREP",
                 version="25.2.8",
+                concept_id="2",
                 record_id="2",
                 record_url="https://zenodo.org/records/2",
+                mirror_url="",
             ),
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="bids-validator",
                 version="2.0.3",
+                concept_id="3",
                 record_id="3",
                 record_url="https://zenodo.org/records/3",
+                mirror_url="",
             ),
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="bidsification",
                 name="dcm2bids",
                 version="3.2.0",
+                concept_id="4",
                 record_id="4",
                 record_url="https://zenodo.org/records/4",
+                mirror_url="",
             ),
         ]
 
@@ -167,19 +180,23 @@ class TestMergeCatalog(unittest.TestCase):
 
     def test_multiple_versions_of_new_pipeline_marked_new(self) -> None:
         incoming = [
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="newpipe",
                 version="1.0.0",
+                concept_id="10",
                 record_id="10",
                 record_url="https://zenodo.org/records/10",
+                mirror_url="",
             ),
-            update_catalog.ZenodoPipeline(
+            update_catalog.MirroredPipeline(
                 pipeline_type="processing",
                 name="newpipe",
                 version="2.0.0",
+                concept_id="11",
                 record_id="11",
                 record_url="https://zenodo.org/records/11",
+                mirror_url="",
             ),
         ]
         merged, additions = update_catalog.merge_catalog(
@@ -192,52 +209,44 @@ class TestMergeCatalog(unittest.TestCase):
         self.assertTrue(all(item.is_new_pipeline for item in additions))
 
 
-class TestFetchAndEndToEnd(unittest.TestCase):
-    def test_fetch_community_records_follows_pagination(self) -> None:
-        page_1 = {
-            "hits": {"total": 2, "hits": [{"id": 1}]},
-            "links": {"next": "https://zenodo.org/api/communities/nipoppy/records?page=2"},
-        }
-        page_2 = {
-            "hits": {"total": 2, "hits": [{"id": 2}]},
-            "links": {},
-        }
-        with mock.patch.object(
-            update_catalog, "_fetch_json", side_effect=[page_1, page_2]
-        ) as mocked:
-            records = update_catalog.fetch_community_records(community="nipoppy")
-        self.assertEqual(records, [{"id": 1}, {"id": 2}])
-        self.assertEqual(mocked.call_count, 2)
-
-    def test_update_catalogs_writes_formatted_json_and_summary(self) -> None:
-        fake_records = [
-            {
-                "id": 100,
-                "links": {"self_html": "https://zenodo.org/records/100"},
-                "metadata": {
-                    "title": "dcm2bids-3.2.0",
-                    "keywords": [
-                        "Nipoppy",
-                        "pipeline_type:bidsification",
-                        "pipeline_name:dcm2bids",
-                        "pipeline_version:3.2.0",
-                    ],
+class TestEndToEnd(unittest.TestCase):
+    def test_update_catalogs_from_index_file_and_summary(self) -> None:
+        fake_index = {
+            "schema_version": "1.0",
+            "generated_at": "2026-12-14T09:35:00+00:00",
+            "concepts": [
+                {
+                    "concept_id": "10",
+                    "latest_record_id": "100",
+                    "pipeline_type": "bidsification",
+                    "pipeline_name": "dcm2bids",
+                    "pipeline_version": "3.2.0",
+                    "in_nipoppy_community": True,
+                    "path": "records/10/100/files",
+                    "record_ids": ["100"],
                 },
-            },
-            {
-                "id": 200,
-                "links": {"self_html": "https://zenodo.org/records/200"},
-                "metadata": {
-                    "title": "samseg_long-1.0.0",
-                    "keywords": [
-                        "Nipoppy",
-                        "pipeline_type:processing",
-                        "pipeline_name:samseg_long",
-                        "pipeline_version:1.0.0",
-                    ],
+                {
+                    "concept_id": "20",
+                    "latest_record_id": "200",
+                    "pipeline_type": "processing",
+                    "pipeline_name": "samseg_long",
+                    "pipeline_version": "1.0.0",
+                    "in_nipoppy_community": True,
+                    "path": "records/20/200/files",
+                    "record_ids": ["200"],
                 },
-            },
-        ]
+                {
+                    "concept_id": "30",
+                    "latest_record_id": "300",
+                    "pipeline_type": "processing",
+                    "pipeline_name": "uncurated",
+                    "pipeline_version": "1.0.0",
+                    "in_nipoppy_community": False,
+                    "path": "records/30/300/files",
+                    "record_ids": ["300"],
+                },
+            ],
+        }
 
         tmp_base = "/var/tmp" if Path("/var/tmp").is_dir() else None
         with tempfile.TemporaryDirectory(dir=tmp_base) as tmpdir:
@@ -256,12 +265,14 @@ class TestFetchAndEndToEnd(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            index_file = root / "index.json"
+            index_file.write_text(json.dumps(fake_index), encoding="utf-8")
 
-            with mock.patch.object(
-                update_catalog, "fetch_community_records", return_value=fake_records
-            ):
-                additions = update_catalog.update_catalogs(root)
+            additions, generated_at = update_catalog.update_catalogs(
+                root, index_file=index_file
+            )
 
+            self.assertEqual(generated_at, "2026-12-14T09:35:00+00:00")
             self.assertEqual(len(additions), 2)
 
             bids_text = (root / "bidsification/bidsification.json").read_text(encoding="utf-8")
@@ -280,11 +291,37 @@ class TestFetchAndEndToEnd(unittest.TestCase):
                 ],
             )
 
-            summary = update_catalog.format_summary_markdown(additions)
+            summary = update_catalog.format_summary_markdown(
+                additions, generated_at=generated_at
+            )
+            self.assertIn("nipoppy/pipeline-store-mirror/index.json", summary)
+            self.assertIn("2026-12-14T09:35:00+00:00", summary)
             self.assertIn("bidsification/bidsification.json", summary)
             self.assertIn("processing/processing.json", summary)
             self.assertIn("[zenodo.100](https://zenodo.org/records/100)", summary)
-            self.assertIn("[zenodo.200](https://zenodo.org/records/200)", summary)
+            self.assertIn(
+                "[files](https://github.com/nipoppy/pipeline-store-mirror/tree/main/records/20/200/files)",
+                summary,
+            )
+
+    def test_update_catalogs_uses_fetch_index_when_no_file_given(self) -> None:
+        fake_index = {"schema_version": "1.0", "concepts": []}
+        tmp_base = "/var/tmp" if Path("/var/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=tmp_base) as tmpdir:
+            root = Path(tmpdir)
+            (root / "bidsification").mkdir()
+            (root / "processing").mkdir()
+            (root / "bidsification/bidsification.json").write_text("[]\n", encoding="utf-8")
+            (root / "processing/processing.json").write_text("[]\n", encoding="utf-8")
+
+            with mock.patch.object(
+                update_catalog, "fetch_index", return_value=fake_index
+            ) as mocked:
+                additions, generated_at = update_catalog.update_catalogs(root)
+
+            mocked.assert_called_once_with(update_catalog.DEFAULT_INDEX_URL)
+            self.assertEqual(additions, [])
+            self.assertIsNone(generated_at)
 
 
 if __name__ == "__main__":

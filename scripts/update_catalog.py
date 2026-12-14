@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Update the Nipoppy pipeline catalog JSON files from a Zenodo community.
+"""Update the Nipoppy pipeline catalog JSON files from pipeline-store-mirror.
 
-Queries the curated Nipoppy Zenodo community for published pipeline records,
-reads pipeline metadata from Zenodo keywords, and adds missing pipelines or
-versions to ``bidsification/bidsification.json`` and
+Fetches ``index.json`` from ``nipoppy/pipeline-store-mirror``, selects records
+in the curated Nipoppy Zenodo community (``in_nipoppy_community: true``), and
+adds missing pipelines or versions to ``bidsification/bidsification.json`` and
 ``processing/processing.json`` while keeping all existing entries.
 """
 
@@ -12,21 +12,20 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import re
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-ZENODO_API_BASE = "https://zenodo.org/api"
-DEFAULT_COMMUNITY = "nipoppy"
-DEFAULT_PAGE_SIZE = 25
-MAX_PAGES = 500
+MIRROR_REPO = "nipoppy/pipeline-store-mirror"
+MIRROR_BRANCH = "main"
+DEFAULT_INDEX_URL = (
+    f"https://raw.githubusercontent.com/{MIRROR_REPO}/{MIRROR_BRANCH}/index.json"
+)
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_RETRIES = 4
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -44,14 +43,16 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class ZenodoPipeline:
-    """Pipeline metadata extracted from a Zenodo record."""
+class MirroredPipeline:
+    """Pipeline metadata extracted from a pipeline-store-mirror index entry."""
 
     pipeline_type: str
     name: str
     version: str
+    concept_id: str
     record_id: str
     record_url: str
+    mirror_url: str
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class CatalogAddition:
     is_new_pipeline: bool
     record_id: str
     record_url: str
+    mirror_url: str
 
 
 def version_sort_key(version: str) -> tuple[tuple[tuple[int, Any], ...], str]:
@@ -79,63 +81,6 @@ def version_sort_key(version: str) -> tuple[tuple[tuple[int, Any], ...], str]:
     return (tuple(parsed), version)
 
 
-def _fetch_json(
-    url: str,
-    *,
-    token: str | None = None,
-    timeout: int = REQUEST_TIMEOUT_SECONDS,
-    max_retries: int = MAX_RETRIES,
-) -> dict[str, Any]:
-    """Fetch JSON from a URL with retry and backoff on transient errors."""
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    for attempt in range(1, max_retries + 1):
-        request = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code not in RETRYABLE_STATUS_CODES or attempt == max_retries:
-                raise RuntimeError(
-                    f"Zenodo API request failed with HTTP {exc.code} for {url}"
-                ) from exc
-            retry_after = exc.headers.get("Retry-After") if exc.headers else None
-            delay = _compute_retry_delay(attempt, retry_after)
-            logger.warning(
-                "Zenodo API returned HTTP %s for %s (attempt %d/%d); "
-                "retrying in %.1fs.",
-                exc.code,
-                url,
-                attempt,
-                max_retries,
-                delay,
-            )
-            time.sleep(delay)
-        except (urllib.error.URLError, TimeoutError) as exc:
-            if attempt == max_retries:
-                raise RuntimeError(
-                    f"Zenodo API request failed for {url}: {exc}"
-                ) from exc
-            delay = _compute_retry_delay(attempt, None)
-            logger.warning(
-                "Zenodo API network error for %s (attempt %d/%d): %s; "
-                "retrying in %.1fs.",
-                url,
-                attempt,
-                max_retries,
-                exc,
-                delay,
-            )
-            time.sleep(delay)
-
-    raise RuntimeError(f"Zenodo API request exhausted retries for {url}")
-
-
 def _compute_retry_delay(attempt: int, retry_after: str | None) -> float:
     """Compute retry delay in seconds from Retry-After or exponential backoff."""
     if retry_after is not None:
@@ -148,128 +93,176 @@ def _compute_retry_delay(attempt: int, retry_after: str | None) -> float:
     return float(min(2**attempt, 30))
 
 
-def fetch_community_records(
-    community: str = DEFAULT_COMMUNITY,
+def fetch_index(
+    index_url: str = DEFAULT_INDEX_URL,
     *,
-    api_base: str = ZENODO_API_BASE,
-    page_size: int = DEFAULT_PAGE_SIZE,
-    token: str | None = None,
-) -> list[dict[str, Any]]:
-    """Fetch all published records in a Zenodo community across all pages."""
-    encoded_community = urllib.parse.quote(community, safe="")
-    params = urllib.parse.urlencode({"size": page_size, "page": 1, "sort": "newest"})
-    next_url: str | None = (
-        f"{api_base.rstrip('/')}/communities/{encoded_community}/records?{params}"
-    )
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+    max_retries: int = MAX_RETRIES,
+) -> dict[str, Any]:
+    """Fetch pipeline-store-mirror index.json with retry on transient errors."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
 
-    records: list[dict[str, Any]] = []
-    visited_urls: set[str] = set()
-    page_count = 0
+    for attempt in range(1, max_retries + 1):
+        request = urllib.request.Request(index_url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError("Unexpected index.json format: root is not an object")
+            return payload
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_STATUS_CODES or attempt == max_retries:
+                raise RuntimeError(
+                    f"Failed to fetch index.json with HTTP {exc.code} from {index_url}"
+                ) from exc
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            delay = _compute_retry_delay(attempt, retry_after)
+            logger.warning(
+                "HTTP %s fetching %s (attempt %d/%d); retrying in %.1fs.",
+                exc.code,
+                index_url,
+                attempt,
+                max_retries,
+                delay,
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt == max_retries:
+                raise RuntimeError(
+                    f"Network error fetching {index_url}: {exc}"
+                ) from exc
+            delay = _compute_retry_delay(attempt, None)
+            logger.warning(
+                "Network error fetching %s (attempt %d/%d): %s; retrying in %.1fs.",
+                index_url,
+                attempt,
+                max_retries,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
 
-    while next_url:
-        if next_url in visited_urls:
-            raise RuntimeError(f"Pagination loop detected at {next_url}")
-        page_count += 1
-        if page_count > MAX_PAGES:
-            raise RuntimeError(f"Exceeded maximum page limit ({MAX_PAGES})")
-        visited_urls.add(next_url)
-
-        payload = _fetch_json(next_url, token=token)
-        hits = payload.get("hits", {}).get("hits", [])
-        if not isinstance(hits, list):
-            raise RuntimeError("Unexpected Zenodo API response: 'hits.hits' is not a list")
-        records.extend(hits)
-
-        next_link = payload.get("links", {}).get("next")
-        next_url = str(next_link) if next_link else None
-
-    logger.info("Fetched %d records from Zenodo community '%s'.", len(records), community)
-    return records
+    raise RuntimeError(f"Exhausted retries fetching {index_url}")
 
 
-def _extract_raw_keywords(metadata: dict[str, Any]) -> list[str]:
-    """Extract keyword strings from Zenodo record metadata."""
-    keywords: list[str] = []
-    raw_keywords = metadata.get("keywords")
-    if isinstance(raw_keywords, list):
-        keywords.extend(item for item in raw_keywords if isinstance(item, str))
-
-    raw_subjects = metadata.get("subjects")
-    if isinstance(raw_subjects, list):
-        for item in raw_subjects:
-            if isinstance(item, dict) and isinstance(item.get("subject"), str):
-                keywords.append(item["subject"])
-            elif isinstance(item, str):
-                keywords.append(item)
-    return keywords
+def load_index(
+    *,
+    index_url: str = DEFAULT_INDEX_URL,
+    index_file: Path | None = None,
+) -> dict[str, Any]:
+    """Load mirror index.json from a local file or remote URL."""
+    if index_file is not None:
+        payload = json.loads(index_file.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unexpected index.json format in {index_file}")
+        return payload
+    return fetch_index(index_url)
 
 
-def parse_pipeline_record(
-    record: dict[str, Any],
+def parse_index_entry(
+    entry: dict[str, Any],
     *,
     allowed_types: set[str] | None = None,
-) -> ZenodoPipeline | None:
-    """Parse a Zenodo record into a ZenodoPipeline, or return None if skipped."""
+    mirror_repo: str = MIRROR_REPO,
+    mirror_branch: str = MIRROR_BRANCH,
+) -> MirroredPipeline | None:
+    """Parse one concept entry from pipeline-store-mirror index.json."""
     if allowed_types is None:
         allowed_types = set(CATALOG_FILES)
 
-    record_id = str(record.get("id", "")).strip()
-    metadata = record.get("metadata")
-    if not isinstance(metadata, dict):
-        logger.warning("Skipping record %s: missing metadata object.", record_id or "<unknown>")
+    concept_id = str(entry.get("concept_id") or "").strip()
+    record_id = str(entry.get("latest_record_id") or "").strip()
+
+    if entry.get("in_nipoppy_community") is not True:
         return None
 
-    parsed_kv: dict[str, str] = {}
-    for keyword in _extract_raw_keywords(metadata):
-        if ":" not in keyword:
-            continue
-        key, value = keyword.split(":", 1)
-        key = key.strip().lower()
-        value = value.strip()
-        if key and value and key not in parsed_kv:
-            parsed_kv[key] = value
+    # Skip concepts whose mirrored records were all removed from Zenodo
+    if "record_ids" in entry and not entry["record_ids"]:
+        logger.info(
+            "Skipping concept %s (%s): no live Zenodo records remain.",
+            concept_id or "<unknown>",
+            record_id or "<unknown>",
+        )
+        return None
 
-    pipeline_type = parsed_kv.get("pipeline_type", "").lower()
-    pipeline_name = parsed_kv.get("pipeline_name", "")
-    pipeline_version = parsed_kv.get("pipeline_version", "")
+    raw_type = entry.get("pipeline_type")
+    raw_name = entry.get("pipeline_name")
+    raw_version = entry.get("pipeline_version")
+
+    pipeline_type = str(raw_type).strip().lower() if raw_type else ""
+    pipeline_name = str(raw_name).strip() if raw_name else ""
+    pipeline_version = str(raw_version).strip() if raw_version else ""
 
     if not pipeline_type or not pipeline_name or not pipeline_version:
         logger.warning(
-            "Skipping record %s (%s): missing required pipeline keywords.",
+            "Skipping concept %s (record %s): missing pipeline metadata fields.",
+            concept_id or "<unknown>",
             record_id or "<unknown>",
-            metadata.get("title", "untitled"),
         )
         return None
 
     if pipeline_type not in allowed_types:
         logger.info(
-            "Skipping record %s (%s %s): pipeline_type '%s' is not tracked.",
-            record_id,
+            "Skipping concept %s (%s %s): pipeline_type '%s' is not tracked.",
+            concept_id or "<unknown>",
             pipeline_name,
             pipeline_version,
             pipeline_type,
         )
         return None
 
-    links = record.get("links")
-    record_url = ""
-    if isinstance(links, dict) and isinstance(links.get("self_html"), str):
-        record_url = links["self_html"]
-    elif record_id:
-        record_url = f"https://zenodo.org/records/{record_id}"
+    record_url = f"https://zenodo.org/records/{record_id}" if record_id else ""
+    mirror_path = str(entry.get("path") or "").strip().lstrip("/")
+    mirror_url = (
+        f"https://github.com/{mirror_repo}/tree/{mirror_branch}/{mirror_path}"
+        if mirror_path
+        else ""
+    )
 
-    return ZenodoPipeline(
+    return MirroredPipeline(
         pipeline_type=pipeline_type,
         name=pipeline_name,
         version=pipeline_version,
+        concept_id=concept_id,
         record_id=record_id,
         record_url=record_url,
+        mirror_url=mirror_url,
     )
+
+
+def extract_pipelines(
+    index_payload: dict[str, Any],
+    *,
+    allowed_types: set[str] | None = None,
+) -> list[MirroredPipeline]:
+    """Extract tracked Nipoppy-community pipelines from an index.json payload."""
+    concepts = index_payload.get("concepts")
+    if not isinstance(concepts, list):
+        raise RuntimeError("Unexpected index.json format: 'concepts' is not a list")
+
+    logger.info(
+        "Loaded %d concept(s) from pipeline-store-mirror index (schema %s, generated %s).",
+        len(concepts),
+        index_payload.get("schema_version", "unknown"),
+        index_payload.get("generated_at", "unknown"),
+    )
+
+    pipelines: list[MirroredPipeline] = []
+    for entry in concepts:
+        if not isinstance(entry, dict):
+            continue
+        parsed = parse_index_entry(entry, allowed_types=allowed_types)
+        if parsed is not None:
+            pipelines.append(parsed)
+    return pipelines
 
 
 def merge_catalog(
     existing_entries: list[dict[str, Any]],
-    zenodo_pipelines: list[ZenodoPipeline],
+    mirrored_pipelines: list[MirroredPipeline],
     *,
     pipeline_type: str,
     catalog_path: Path,
@@ -294,10 +287,9 @@ def merge_catalog(
 
     initially_existing = set(by_lower_name)
     additions: list[CatalogAddition] = []
-    # Deduplicate incoming Zenodo records by (lower_name, version)
     seen_incoming: set[tuple[str, str]] = set()
     sorted_incoming = sorted(
-        zenodo_pipelines,
+        mirrored_pipelines,
         key=lambda item: (item.name.lower(), version_sort_key(item.version), item.record_id),
     )
 
@@ -324,6 +316,7 @@ def merge_catalog(
                     is_new_pipeline=True,
                     record_id=pipeline.record_id,
                     record_url=pipeline.record_url,
+                    mirror_url=pipeline.mirror_url,
                 )
             )
         elif pipeline.version not in by_lower_name[key]["versions"]:
@@ -338,6 +331,7 @@ def merge_catalog(
                     is_new_pipeline=key not in initially_existing,
                     record_id=pipeline.record_id,
                     record_url=pipeline.record_url,
+                    mirror_url=pipeline.mirror_url,
                 )
             )
 
@@ -362,19 +356,26 @@ def format_catalog_json(entries: list[dict[str, Any]]) -> str:
 def format_summary_markdown(
     additions: list[CatalogAddition],
     *,
-    community: str = DEFAULT_COMMUNITY,
+    generated_at: str | None = None,
 ) -> str:
     """Render a Markdown summary suitable for a Pull Request description."""
-    community_url = f"https://zenodo.org/communities/{community}"
+    index_blob_url = f"https://github.com/{MIRROR_REPO}/blob/{MIRROR_BRANCH}/index.json"
     if not additions:
         return (
-            f"No new pipelines or versions found in the "
-            f"[{community} Zenodo community]({community_url}).\n"
+            "No new Nipoppy-community pipelines or versions found in "
+            f"[`{MIRROR_REPO}/index.json`]({index_blob_url}).\n"
         )
 
+    header = (
+        "Automated catalog update from "
+        f"[`{MIRROR_REPO}/index.json`]({index_blob_url})"
+    )
+    if generated_at:
+        header += f" (generated `{generated_at}`)"
+    header += "."
+
     lines = [
-        "Automated catalog update from the "
-        f"[{community} Zenodo community]({community_url}).",
+        header,
         "",
         "### Added entries",
         "",
@@ -387,8 +388,8 @@ def format_summary_markdown(
     for catalog_path in sorted(grouped):
         lines.append(f"#### `{catalog_path.as_posix()}`")
         lines.append("")
-        lines.append("| Pipeline | Version | Change | Zenodo Record |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append("| Pipeline | Version | Change | Zenodo Record | Mirror |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for item in sorted(
             grouped[catalog_path],
             key=lambda a: (a.name.lower(), version_sort_key(a.version)),
@@ -400,7 +401,10 @@ def format_summary_markdown(
                 record_link = item.record_url
             else:
                 record_link = "-"
-            lines.append(f"| `{item.name}` | `{item.version}` | {change} | {record_link} |")
+            mirror_link = f"[files]({item.mirror_url})" if item.mirror_url else "-"
+            lines.append(
+                f"| `{item.name}` | `{item.version}` | {change} | {record_link} | {mirror_link} |"
+            )
         lines.append("")
 
     return "\n".join(lines)
@@ -409,17 +413,18 @@ def format_summary_markdown(
 def update_catalogs(
     catalog_root: Path,
     *,
-    community: str = DEFAULT_COMMUNITY,
-    token: str | None = None,
+    index_url: str = DEFAULT_INDEX_URL,
+    index_file: Path | None = None,
     dry_run: bool = False,
-) -> list[CatalogAddition]:
-    """Fetch Zenodo community records and update catalog JSON files."""
-    records = fetch_community_records(community=community, token=token)
-    pipelines: list[ZenodoPipeline] = []
-    for record in records:
-        parsed = parse_pipeline_record(record, allowed_types=set(CATALOG_FILES))
-        if parsed is not None:
-            pipelines.append(parsed)
+) -> tuple[list[CatalogAddition], str | None]:
+    """Load mirror index.json and update catalog JSON files."""
+    index_payload = load_index(index_url=index_url, index_file=index_file)
+    generated_at = (
+        str(index_payload["generated_at"])
+        if index_payload.get("generated_at")
+        else None
+    )
+    pipelines = extract_pipelines(index_payload, allowed_types=set(CATALOG_FILES))
 
     all_additions: list[CatalogAddition] = []
 
@@ -455,19 +460,28 @@ def update_catalogs(
                 len(additions),
             )
 
-    return all_additions
+    return all_additions, generated_at
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create the command-line argument parser."""
     default_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Update Nipoppy pipeline catalog JSON files from Zenodo."
+        description=(
+            "Update Nipoppy pipeline catalog JSON files from "
+            "nipoppy/pipeline-store-mirror index.json."
+        )
     )
     parser.add_argument(
-        "--community",
-        default=DEFAULT_COMMUNITY,
-        help=f"Zenodo community slug or UUID (default: {DEFAULT_COMMUNITY}).",
+        "--index-url",
+        default=DEFAULT_INDEX_URL,
+        help=f"URL of pipeline-store-mirror index.json (default: {DEFAULT_INDEX_URL}).",
+    )
+    parser.add_argument(
+        "--index-file",
+        type=Path,
+        default=None,
+        help="Optional local path to an index.json file (overrides --index-url).",
     )
     parser.add_argument(
         "--catalog-root",
@@ -504,15 +518,14 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s: %(message)s",
     )
 
-    token = os.environ.get("ZENODO_API_TOKEN", "").strip() or None
-    additions = update_catalogs(
+    additions, generated_at = update_catalogs(
         catalog_root=args.catalog_root,
-        community=args.community,
-        token=token,
+        index_url=args.index_url,
+        index_file=args.index_file,
         dry_run=args.dry_run,
     )
 
-    summary = format_summary_markdown(additions, community=args.community)
+    summary = format_summary_markdown(additions, generated_at=generated_at)
     if args.summary_file is not None:
         args.summary_file.parent.mkdir(parents=True, exist_ok=True)
         args.summary_file.write_text(summary, encoding="utf-8")

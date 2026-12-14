@@ -1,9 +1,9 @@
-name: Update catalog from Zenodo
+name: Update catalog from pipeline-store-mirror
 
 on:
   schedule:
-    # Run daily at 06:00 UTC
-    - cron: "0 6 * * *"
+    # Run daily at 12:00 UTC (after pipeline-store-mirror syncs at 09:33 UTC)
+    - cron: "0 12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: update-catalog-from-zenodo
+  group: update-catalog
   cancel-in-progress: false
 
 jobs:
@@ -32,9 +32,7 @@ jobs:
       - name: Run catalog updater tests
         run: python -B -m unittest discover -s tests -v
 
-      - name: Update catalog from Zenodo
-        env:
-          ZENODO_API_TOKEN: ${{ secrets.ZENODO_API_TOKEN }}
+      - name: Update catalog from pipeline-store-mirror
         run: |
           python -B scripts/update_catalog.py \
             --summary-file "${RUNNER_TEMP}/pr-body.md"
@@ -60,8 +58,8 @@ jobs:
             bidsification/bidsification.json
             processing/processing.json
           author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
-          branch: auto/update-catalog-from-zenodo
+          branch: auto/update-catalog
           delete-branch: true
-          commit-message: "[ENH] Update pipeline catalog from Zenodo"
-          title: "[ENH] Update pipeline catalog from Zenodo"
+          commit-message: "[ENH] Update pipeline catalog from pipeline-store-mirror"
+          title: "[ENH] Update pipeline catalog from pipeline-store-mirror"
           body-path: ${{ runner.temp }}/pr-body.md
