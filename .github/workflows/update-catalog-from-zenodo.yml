@@ -1,0 +1,67 @@
+name: Update catalog from Zenodo
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-catalog-from-zenodo
+  cancel-in-progress: false
+
+jobs:
+  update-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run catalog updater tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Update catalog from Zenodo
+        env:
+          ZENODO_API_TOKEN: ${{ secrets.ZENODO_API_TOKEN }}
+        run: |
+          python -B scripts/update_catalog.py \
+            --summary-file "${RUNNER_TEMP}/pr-body.md"
+
+      - name: Validate catalog JSON files
+        run: |
+          python -c '
+          import json, pathlib, sys
+          for rel in ("bidsification/bidsification.json", "processing/processing.json"):
+              path = pathlib.Path(rel)
+              raw = path.read_text(encoding="utf-8")
+              expected = json.dumps(json.loads(raw), indent=4, sort_keys=True) + "\n"
+              if raw != expected:
+                  print(f"{rel} is not formatted as expected", file=sys.stderr)
+                  sys.exit(1)
+          '
+
+      - name: Create or update Pull Request
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          add-paths: |
+            bidsification/bidsification.json
+            processing/processing.json
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          branch: auto/update-catalog-from-zenodo
+          delete-branch: true
+          commit-message: "[ENH] Update pipeline catalog from Zenodo"
+          title: "[ENH] Update pipeline catalog from Zenodo"
+          body-path: ${{ runner.temp }}/pr-body.md
